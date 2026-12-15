@@ -211,6 +211,23 @@ value for the raw binary (for example, `mise-v2026.12.4-linux-x64`) from the
 
 Defaults to the built-in checksum for the built-in version and runner.
 
+#### `mise-env`
+
+The [Mise environment](https://mise.jdx.dev/configuration/environments.html) to
+use when `use-mise` is `true`. The action exports it as `MISE_ENV` for the
+install and the rest of the job, so Mise loads `mise.<env>.toml` and
+`mise.<env>.lock` on top of the base configuration, and `node` and `yarn`
+resolve to that environment's versions. This is useful for a matrix over
+several Node.js versions, where a base `mise.toml` pins the latest version and
+files like `mise.node22.toml` override `node`.
+
+The environment's files are included in the `node_modules` cache key, together
+with the environment name, so matrix legs do not share a cache. Only letters,
+numbers, `_`, and `-` are allowed, and any other value fails the action. A
+list of environments, such as `ci,linux`, is not supported.
+
+Defaults to no environment.
+
 ## Contributing
 
 ### Setup

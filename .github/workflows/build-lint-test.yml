@@ -323,6 +323,71 @@ jobs:
         if: ${{ steps.checkout-and-setup.outputs.node-modules-cache-hit || steps.checkout-and-setup.outputs.yarn-cache-hit }}
         run: exit 1
 
+  test-mise:
+    name: Test Mise (${{ matrix.mise-env || 'no environment' }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - mise-env: ''
+            expected-node-major: '24'
+          - mise-env: node22
+            expected-node-major: '22'
+    steps:
+      - uses: actions/checkout@v7
+
+      # Mise must work without `.nvmrc` and `node-version`.
+      - name: Write Mise configuration
+        run: |
+          rm .nvmrc
+          printf '[tools]\nnode = "24"\n' > mise.toml
+          printf '[tools]\nnode = "22"\n' > mise.node22.toml
+
+      - name: Checkout and setup environment
+        id: checkout-and-setup
+        uses: ./
+        with:
+          is-high-risk-environment: false
+          cache-node-modules: true
+          skip-install: true
+          use-mise: true
+          mise-env: ${{ matrix.mise-env }}
+
+      - name: Ensure correct Node.js version
+        run: |
+          echo "Node.js version: $(node --version)"
+          [[ "$(node --version)" == "v${EXPECTED_NODE_MAJOR}."* ]]
+        shell: bash
+        env:
+          EXPECTED_NODE_MAJOR: ${{ matrix.expected-node-major }}
+
+      - name: Ensure MISE_ENV is set for later steps
+        run: |
+          [[ "${MISE_ENV:-}" == "$EXPECTED_MISE_ENV" ]]
+        shell: bash
+        env:
+          EXPECTED_MISE_ENV: ${{ matrix.mise-env }}
+
+  test-mise-invalid-env:
+    name: Test Mise with an invalid environment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Checkout and setup environment
+        id: checkout-and-setup
+        continue-on-error: true
+        uses: ./
+        with:
+          is-high-risk-environment: false
+          skip-install: true
+          use-mise: true
+          mise-env: ../node22
+
+      - name: Ensure previous step failed
+        if: ${{ steps.checkout-and-setup.outcome == 'success' }}
+        run: exit 1
+
   test-do-not-checkout-twice:
     name: Test do not checkout twice
     runs-on: ubuntu-latest
