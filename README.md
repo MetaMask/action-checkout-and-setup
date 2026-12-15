@@ -177,6 +177,40 @@ manages its own dependency installation.
 
 Defaults to `false`.
 
+#### `use-mise`
+
+If set to `true`, the action installs Node.js and Yarn with
+[Mise](https://mise.jdx.dev) using
+[`jdx/mise-action`](https://github.com/jdx/mise-action), instead of
+`actions/setup-node` and Corepack. The Node.js resolution, `corepack enable`,
+Yarn hydration, and `actions/setup-node` Yarn cache steps are skipped. Tool
+versions come from the repository's Mise configuration, so `yarn-tarball` and
+`node-version` have no effect, and neither `.nvmrc` nor `node-version` is
+required. The `node_modules` cache key uses a hash of the repository's Mise
+configuration files (such as `mise.toml`, `mise.lock`, and `.tool-versions`)
+instead of the Node.js version. Mise's own cache is disabled when
+`is-high-risk-environment` is `true`.
+
+Defaults to `false`.
+
+#### `mise-version`
+
+The version of Mise to install when `use-mise` is `true`.
+
+Defaults to a version pinned in `action.yml`. That version ships with SHA-256
+checksums for Linux x64, macOS ARM64, and Windows x64 runners, and the download
+is verified against them. On other runners, or if you set a different version,
+you must also set `mise-sha256`, or the action fails.
+
+#### `mise-sha256`
+
+The SHA-256 checksum of the Mise binary for `mise-version`, used to verify the
+download. The checksum differs per runner platform and architecture. Use the
+value for the raw binary (for example, `mise-v2026.12.4-linux-x64`) from the
+`SHASUMS256.txt` file of the Mise release.
+
+Defaults to the built-in checksum for the built-in version and runner.
+
 ## Contributing
 
 ### Setup

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `use-mise` input to install Node.js and Yarn with Mise instead of `actions/setup-node` and Corepack
+
 ## [3.5.2]
 
 ### Changed
