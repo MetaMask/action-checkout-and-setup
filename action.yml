@@ -49,6 +49,22 @@ inputs:
     description: 'Skip all Yarn install steps. The repository is still checked out and Node.js is still set up, but dependencies are not installed.'
     required: false
     default: 'false'
+  use-mise:
+    description: 'Install Node.js and Yarn with Mise (using `jdx/mise-action`) instead of `actions/setup-node` and Corepack. Tool versions come from the repository Mise configuration.'
+    required: false
+    default: 'false'
+  mise-version:
+    description: 'Mise version to install when `use-mise` is true. If not provided, a built-in pinned version is used, with a built-in checksum for Linux x64, macOS ARM64, and Windows x64.'
+    required: false
+    default: ''
+  mise-sha256:
+    description: 'SHA-256 checksum of the Mise binary for `mise-version`, used to verify the download. Specific to the runner platform and architecture. Required for the checksum to be verified when `mise-version` is set.'
+    required: false
+    default: ''
+  mise-env:
+    description: 'Mise environment to use when `use-mise` is true, exported as `MISE_ENV` for the install and the rest of the job. Loads `mise.<env>.toml` and `mise.<env>.lock` on top of the base configuration, for example to test several Node.js versions in a matrix. Only letters, numbers, `_`, and `-` are allowed.'
+    required: false
+    default: ''
 
 # The outputs are for the unit tests in `build-lint-test.yml`, and
 # probably not useful for other workflows.
@@ -93,6 +109,19 @@ runs:
         fi
       shell: bash
 
+    # The value ends up in file paths and an environment variable, so reject
+    # anything unexpected before it is used.
+    - name: Validate Mise environment
+      if: ${{ inputs.use-mise == 'true' && inputs.mise-env != '' }}
+      run: |
+        if [[ ! "$MISE_ENV_INPUT" =~ ^[A-Za-z0-9_-]+$ ]]; then
+          echo "::error::Invalid value for 'mise-env'. Only letters, numbers, '_', and '-' are allowed."
+          exit 1
+        fi
+      shell: bash
+      env:
+        MISE_ENV_INPUT: ${{ inputs.mise-env }}
+
     - name: Download repository metadata from current commit
       id: download-repository-metadata
       run: |
@@ -129,7 +158,11 @@ runs:
         }
 
         NVMRC_PATH=""
-        if [[ -s .nvmrc ]]; then
+        if [[ "$USE_MISE" == "true" ]]; then
+          # Mise takes the Node.js version from its own configuration, so
+          # neither .nvmrc nor node-version is required.
+          :
+        elif [[ -s .nvmrc ]]; then
           NVMRC_PATH=".nvmrc"
         elif [[ -z "$INPUT_NODE_VERSION" ]]; then
           # .nvmrc is required only when the caller did not provide node-version.
@@ -143,6 +176,29 @@ runs:
           fi
         fi
         write_output "nvmrc-path" "$NVMRC_PATH"
+
+        if [[ "$USE_MISE" == "true" ]]; then
+          # The "Hash Mise configuration" step needs these files in the
+          # workspace, because hashFiles() cannot read anywhere else. Files that
+          # do not exist at the requested ref are skipped. Keep the list in sync
+          # with that step.
+          MISE_CONFIG_FILES=(
+            mise.toml .mise.toml mise.lock .tool-versions
+            .config/mise.toml .config/mise/config.toml
+            .mise/config.toml mise/config.toml
+            .nvmrc .node-version
+          )
+          if [[ -n "$MISE_ENV_INPUT" ]]; then
+            MISE_CONFIG_FILES+=("mise.${MISE_ENV_INPUT}.toml" "mise.${MISE_ENV_INPUT}.lock")
+          fi
+
+          for config_file in "${MISE_CONFIG_FILES[@]}"; do
+            if [[ ! -s "$config_file" ]]; then
+              mkdir -p "$(dirname "$config_file")"
+              download_file "$config_file" "$config_file" 2> /dev/null || rm -f "$config_file"
+            fi
+          done
+        fi
 
         YARN_LOCK_AVAILABLE="false"
         if [[ -s yarn.lock ]]; then
@@ -187,8 +243,26 @@ runs:
         COMMIT_HASH: ${{ inputs.ref || github.sha }}
         REPO_VISIBILITY: ${{ github.event.repository.visibility }}
         SKIP_INSTALL: ${{ inputs.skip-install }}
+        USE_MISE: ${{ inputs.use-mise }}
+        MISE_ENV_INPUT: ${{ inputs.mise-env }}
+
+    # The environment name is part of the output, and so of the node_modules
+    # cache keys, so matrix legs that use different environments never share a
+    # key, even when their environment files are missing.
+    - name: Hash Mise configuration
+      if: ${{ inputs.use-mise == 'true' }}
+      id: hash-mise-config
+      run: |
+        echo "hash=mise-${MISE_ENV_INPUT:+$MISE_ENV_INPUT-}${MISE_CONFIG_HASH:-none}" >> "$GITHUB_OUTPUT"
+      shell: bash
+      env:
+        MISE_ENV_INPUT: ${{ inputs.mise-env }}
+        # With no environment, the last two patterns match no file, so the hash
+        # only covers the base configuration.
+        MISE_CONFIG_HASH: ${{ hashFiles('mise.toml', '.mise.toml', 'mise.lock', '.tool-versions', '.config/mise.toml', '.config/mise/config.toml', '.mise/config.toml', 'mise/config.toml', '.nvmrc', '.node-version', format('mise.{0}.toml', inputs.mise-env), format('mise.{0}.lock', inputs.mise-env)) }}
 
     - name: Synthesize our node version from inputs.node-version and .nvmrc
+      if: ${{ inputs.use-mise != 'true' }}
       id: compute-node-version
       run: |
         # If inputs.node-version is not provided then use .nvmrc
@@ -305,7 +379,7 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.compute-node-modules-cache-paths.outputs.paths }}
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.compute-node-version.outputs.node-version }}-${{ hashFiles('yarn.lock') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.compute-node-version.outputs.node-version || steps.hash-mise-config.outputs.hash }}-${{ hashFiles('yarn.lock') }}
         lookup-only: true
 
     # Checkout repository only if not already checked out.
@@ -318,8 +392,57 @@ runs:
         ref: ${{ inputs.ref }}
         persist-credentials: ${{ inputs.persist-credentials }}
 
+    - name: Resolve Mise version and checksum
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise == 'true' }}
+      id: resolve-mise
+      run: |
+        # Update these together. The checksums are for the raw binaries listed
+        # in `SHASUMS256.txt` of the Mise release, which is what
+        # `jdx/mise-action` hashes after installing.
+        DEFAULT_MISE_VERSION="2026.12.4"
+        MISE_SHA256_LINUX_X64="afd33f0ecd6682a1760541af388d3b3edb005b7b225193af87221cba0bc45128"
+        MISE_SHA256_MACOS_ARM64="a59205557d94a9d43f334e5a336a69462df0e965ded1ee3bc9330f42fd92d54d"
+        MISE_SHA256_WINDOWS_X64="ccab8289f1629ca65ea1d73693d2a6f5b61d015d13b5203670d7de30de713be5"
+
+        VERSION="${INPUT_MISE_VERSION:-$DEFAULT_MISE_VERSION}"
+        SHA256="$INPUT_MISE_SHA256"
+
+        # The built-in checksums only apply to the built-in version.
+        if [[ -z "$SHA256" && "$VERSION" == "$DEFAULT_MISE_VERSION" ]]; then
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) SHA256="$MISE_SHA256_LINUX_X64" ;;
+            macOS-ARM64) SHA256="$MISE_SHA256_MACOS_ARM64" ;;
+            Windows-X64) SHA256="$MISE_SHA256_WINDOWS_X64" ;;
+            *) ;;
+          esac
+        fi
+
+        if [[ -z "$SHA256" ]]; then
+          echo "::error::No Mise checksum available for version $VERSION on $RUNNER_OS-$RUNNER_ARCH. Set the 'mise-sha256' input to the checksum of the Mise binary."
+          exit 1
+        fi
+
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+      shell: bash
+      env:
+        INPUT_MISE_VERSION: ${{ inputs.mise-version }}
+        INPUT_MISE_SHA256: ${{ inputs.mise-sha256 }}
+
+    - name: Set up Node.js and Yarn with Mise
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise == 'true' }}
+      uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd
+      with:
+        version: ${{ steps.resolve-mise.outputs.version }}
+        sha256: ${{ steps.resolve-mise.outputs.sha256 }}
+        # Exports `MISE_ENV` for the install and the rest of the job. Does
+        # nothing when empty.
+        mise_env: ${{ inputs.mise-env }}
+        cache: ${{ inputs.is-high-risk-environment == 'false' }}
+        cache_save: ${{ inputs.is-high-risk-environment == 'false' }}
+
     - name: Resolve latest Node.js patch version
-      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' }}
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise != 'true' }}
       id: resolve-node-version
       run: |
         # Reuse the release index if the "lts/*" lookup already downloaded it.
@@ -344,14 +467,14 @@ runs:
         NODE_INDEX_FILE: ${{ runner.temp }}/node-release-index.json
 
     - name: Set up Node.js
-      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' }}
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise != 'true' }}
       uses: actions/setup-node@v6
       id: setup-node
       with:
         node-version: ${{ steps.resolve-node-version.outputs.node-version }}
 
     - name: Print Node.js version
-      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' }}
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise != 'true' }}
       run: |
         echo "Using Node.js version: $NODE_VERSION"
       shell: bash
@@ -359,12 +482,12 @@ runs:
         NODE_VERSION: ${{ steps.setup-node.outputs.node-version }}
 
     - run: corepack enable
-      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' }}
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise != 'true' }}
       shell: bash
 
     # Hydrate yarn using the specified command when hydration is enabled
     - name: Hydrate Yarn
-      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' }}
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise != 'true' }}
       run: |
         # If YARN_TARBALL exists in the file system, hydrate
         if [ -s "$YARN_TARBALL" ]; then
@@ -384,10 +507,10 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.compute-node-modules-cache-paths.outputs.paths }}
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.compute-node-version.outputs.node-version }}-${{ hashFiles('yarn.lock') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.compute-node-version.outputs.node-version || steps.hash-mise-config.outputs.hash }}-${{ hashFiles('yarn.lock') }}
 
     - name: Conditionally restore action/setup-node cache
-      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.is-high-risk-environment != 'true' && steps.download-node-modules.outputs.cache-hit != 'true' && inputs.skip-install != 'true' }}
+      if: ${{ steps.try-skip-setup.outputs.cache-hit != 'true' && inputs.use-mise != 'true' && inputs.is-high-risk-environment != 'true'&& steps.download-node-modules.outputs.cache-hit != 'true' && inputs.skip-install != 'true' }}
       uses: actions/setup-node@v6
       id: restore-setup-node-cache
       with:
@@ -435,4 +558,4 @@ runs:
       uses: actions/cache/save@v6
       with:
         path: ${{ steps.compute-node-modules-cache-paths.outputs.paths }}
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.compute-node-version.outputs.node-version }}-${{ hashFiles('yarn.lock') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.compute-node-version.outputs.node-version || steps.hash-mise-config.outputs.hash }}-${{ hashFiles('yarn.lock') }}

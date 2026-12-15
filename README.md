@@ -177,6 +177,57 @@ manages its own dependency installation.
 
 Defaults to `false`.
 
+#### `use-mise`
+
+If set to `true`, the action installs Node.js and Yarn with
+[Mise](https://mise.jdx.dev) using
+[`jdx/mise-action`](https://github.com/jdx/mise-action), instead of
+`actions/setup-node` and Corepack. The Node.js resolution, `corepack enable`,
+Yarn hydration, and `actions/setup-node` Yarn cache steps are skipped. Tool
+versions come from the repository's Mise configuration, so `yarn-tarball` and
+`node-version` have no effect, and neither `.nvmrc` nor `node-version` is
+required. The `node_modules` cache key uses a hash of the repository's Mise
+configuration files (such as `mise.toml`, `mise.lock`, and `.tool-versions`)
+instead of the Node.js version. Mise's own cache is disabled when
+`is-high-risk-environment` is `true`.
+
+Defaults to `false`.
+
+#### `mise-version`
+
+The version of Mise to install when `use-mise` is `true`.
+
+Defaults to a version pinned in `action.yml`. That version ships with SHA-256
+checksums for Linux x64, macOS ARM64, and Windows x64 runners, and the download
+is verified against them. On other runners, or if you set a different version,
+you must also set `mise-sha256`, or the action fails.
+
+#### `mise-sha256`
+
+The SHA-256 checksum of the Mise binary for `mise-version`, used to verify the
+download. The checksum differs per runner platform and architecture. Use the
+value for the raw binary (for example, `mise-v2026.12.4-linux-x64`) from the
+`SHASUMS256.txt` file of the Mise release.
+
+Defaults to the built-in checksum for the built-in version and runner.
+
+#### `mise-env`
+
+The [Mise environment](https://mise.jdx.dev/configuration/environments.html) to
+use when `use-mise` is `true`. The action exports it as `MISE_ENV` for the
+install and the rest of the job, so Mise loads `mise.<env>.toml` and
+`mise.<env>.lock` on top of the base configuration, and `node` and `yarn`
+resolve to that environment's versions. This is useful for a matrix over
+several Node.js versions, where a base `mise.toml` pins the latest version and
+files like `mise.node22.toml` override `node`.
+
+The environment's files are included in the `node_modules` cache key, together
+with the environment name, so matrix legs do not share a cache. Only letters,
+numbers, `_`, and `-` are allowed, and any other value fails the action. A
+list of environments, such as `ci,linux`, is not supported.
+
+Defaults to no environment.
+
 ## Contributing
 
 ### Setup
